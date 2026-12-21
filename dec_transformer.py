@@ -228,9 +228,11 @@ print("Next token:", repr(tokenizer.decode([next_token.item()])))   # that value
 # max_context_window = 8. And we know our context length that our model can process
 # is 8 tokens in single forward pass, it can pay attention to only 8 tokens.
 
-def generate(promptIDs, max_new_tokens):
+def generate(promptIDs, max_new_tokens, temperature, top_k, top_p):
   dec.eval()
+
   IDs = promptIDs
+
   with torch.no_grad():
     for _ in range(max_new_tokens):
 
@@ -241,29 +243,59 @@ def generate(promptIDs, max_new_tokens):
         logits = dec(cond_IDs)
 
         # 3.last token's logits
-        last_token_logits = logits[ : ,-1, : ]  # all batches-last token-all dimensions(C)
+        last_token_logits = logits[ : ,-1, : ]  # all batches-last token-all dimensions(C) , we are doing sliding window for context management
 
-        # 4.softmax for probs
-        probs = F.softmax(last_token_logits, dim=-1)
+        # 4.Implementing topk
+        if top_k is not None:
+          values, indices = torch.topk(last_token_logits, k=top_k)  # topk returns top-k values/logits and respective indices of shape (1,values) -> [[values]]
+          last_token_logits = last_token_logits.masked_fill(
+              last_token_logits < values[ : ,-1: ],
+              float('-inf')
+          )
+        
+        # 5.Implement top_p (cumulative probability sampling)
+        if top_p < 1.0:
+          sorted_logits, sorted_indices = torch.sort(last_token_logits, descending=True, dim=-1)
+          sorted_probs = F.softmax(sorted_logits, dim=-1)
+          cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
 
-        # next_token
+          mask = cumulative_probs >= top_p
+          mask[:,1:] = mask[:,:-1].clone()
+          mask[:,0] = False
+
+          sorted_logits = sorted_logits.masked_fill(mask, float('-inf'))
+          last_token_logits = last_token_logits.scatter(
+              dim=-1,
+              index=sorted_indices,
+              src=sorted_logits
+          )
+
+        # 6.softmax for probs
+        probs = F.softmax(last_token_logits/temperature, dim=-1)  # first we divide logits with temp and then softmax applied to get prob distribution
+
+        # 7.next_token prediction
+        '''
         next_token = torch.argmax(probs, dim=-1, keepdim=True) # probs gives (1,50257). but this gives single index(1,) but we want (1,1) eg:[[index]] so keepdim=True.
+        '''
+        next_token = torch.multinomial(probs, num_samples=1)  # No need of keepdim BCZ multinomial by default keeps dimension as it is.
 
-        # append this next token to IDs
+        # 8.Append this next token to IDs
         IDs = torch.cat((IDs, next_token), dim=1)  # dim=1 means append tokens(T) only eg:cat of [[22,36]] & [[index(56)]] -> [[22,36,56]]
 
   return IDs  # here we return all tokens (added new 20 tokens)
 
-prompt = "one day"
+prompt = "One day"
 
-promptIDs = torch.tensor(tokenizer.encode(prompt), dtype=torch.long).unsqueeze(0)  # unsqueeze(0) does is list of tokenIDs to tensor of tokenIDs
+promptIDs = torch.tensor(tokenizer.encode(prompt), dtype=torch.long).unsqueeze(0)  # unsqueeze(0) does is adds a 0 dimension to tensor of tokenIDs eg: tensor [promptIDs] to tensor [[prom]] - shape is (1,promptIDs)
 print(promptIDs.shape)
 
+temperature = 0.8
 max_new_tokens = 20  # we will get next 20 tokens after prompt
+top_k=3
+top_p = 1.0
 
-generated_IDs = generate(promptIDs, max_new_tokens)
+generated_IDs = generate(promptIDs, max_new_tokens, temperature, top_k, top_p)
 print(generated_IDs.shape)
 print()
 
 print(repr(tokenizer.decode(generated_IDs[0].tolist())))    # generated[0] does is (1,20+prompt_IDs) -> tensor(20+prompt_IDs,)
-
