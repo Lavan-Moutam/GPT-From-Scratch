@@ -1,9 +1,16 @@
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-
+# transformers is a HuggingFace library
 from transformers import GPT2TokenizerFast
+
+tokenizer = GPT2TokenizerFast.from_pretrained("gpt2")
+print("Tokenizer vocab_size:", tokenizer.vocab_size)
+
+# datasets is a huggingface's library
+from datasets import load_dataset
 
 class MHA(nn.Module):
   def __init__(self, C, n_heads, T):
@@ -123,72 +130,124 @@ class Decoder(nn.Module):
 
     return logits
 
-tokenizer = GPT2TokenizerFast.from_pretrained("gpt2")
-print(tokenizer.vocab_size)
+print(torch.cuda.is_available())
+print()
+print(torch.cuda.device_count())
 
-text = """
-Once upon a time, there was a little boy named Jack.
-Jack loved playing in the garden.
-One day, he found a small bird under a tree.
-The bird was unable to fly.
-Jack carefully picked up the bird and gave it some water.
-After a few days, the bird became healthy and flew away.
+for i in range(torch.cuda.device_count()):
+  print(torch.cuda.get_device_name(i))
 
-The sun rises in the east.
-People need food and water to survive.
-Learning new things helps us understand the world.
-Reading books improves our knowledge and imagination.
-capital of India Delhi and capital of US is Washington.
-"""
+print()
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")  # makes our code compatible with both GPU and CPU
+print(device)
 
-token_ids = tokenizer.encode(text)
+dataset = load_dataset("roneneldan/TinyStories", streaming=True)    # streaming allows us to progressively load data instead of loading whole
+print(dataset)                                                      # streaming=True : returns iterable dictionary having train and test dicts
 
-print(token_ids)
-print("\ntotal tokenIDs:", len(token_ids))
+train_data = dataset["train"]                                       # returns train data iterable dictionary from dataset iterable dictionary
+val_data = dataset["validation"]                                    # returns validation data iterable dictionary from dataset iterable dictionary
 
-print(tokenizer.decode(token_ids))
+# TinyStories dataset has 22 lakh(2.2M) train stories and 22K validation stories but for now we experiment with 10000 train and 500 val stories
+# we'll tokenize all 10000 stories into 1D tensor so that we can pass it to our get_batch(), which expects one dimensional tensor.
 
-data = torch.tensor(token_ids, dtype = torch.long)  # converting list of tokenIDs into tensor of tokenIDs
+def tokenize_dataset(data, num_stories):
+  all_token_ids = []
 
-print("data shape:", data.shape)
+  for sample in data.take(num_stories):
+
+    token_ids = tokenizer.encode(sample["text"])
+    token_ids.append(tokenizer.eos_token_id)
+    all_token_ids.extend(token_ids)
+
+  return all_token_ids
+
+
+train_IDs = torch.tensor(tokenize_dataset(train_data, 10000), dtype=torch.long)
+val_IDs = torch.tensor(tokenize_dataset(val_data, 500), dtype=torch.long)
+print("no of tokens in train_IDs:", len(train_IDs), train_IDs.shape)
+print("no of tokens in val_IDs:", len(val_IDs), val_IDs.shape)
 
 # let's initialize Decoder class
 
 C = 32       # hidden_size or dimension
 n_heads = 4
-vocab_size = tokenizer.vocab_size
 B=4   # sequences
 T=8    # tokens or context length per sequence
+training_steps = 1000
 
-dec = Decoder(C, n_heads, T, vocab_size)
+vocab_size = tokenizer.vocab_size
 
+dec = Decoder(C, n_heads, T, vocab_size).to(device)
+
+print(next(dec.parameters()).device)   # (for verify purpose)returns device where 1st tensor of dec.parameters() is residing, that's why next() used
+
+print("Total parameters:", sum(p.numel() for p in dec.parameters()))  #"number of elements" returns the total count of individual values inside a tensor as a single integer.
+
+
+optimizer = torch.optim.AdamW(
+    dec.parameters(),
+    lr = 0.001
+)
+
+def get_batch(IDs):
+
+  ix = torch.randint(0, len(IDs)-T, (B,))   # gives (4,)
+
+  x = torch.stack([IDs[i:i+T] for i in ix])   # gives (4,8)
+  y = torch.stack([IDs[i+1:i+T+1] for i in ix])
+
+  return x.to(device), y.to(device)
+
+
+# PERIODIC TRAINING AND VALIDATION LOSS DURING TRAINING
+'''At every 100 training steps, we temporarily stop updating the weights and evaluate the same model on:
+- 100 random training batches to get avg loss.
+- 100 random validation batches to get avg loss.
+This gives us more stable and comparable estimates using the same model weights.'''
+
+@torch.no_grad
+def estimate_loss():
+  dec.eval()    # ensures no dropouts
+  out = {}      # dict that gonna filled up with avg of 100 random batches from train_IDs and similarly for val_IDs, after every 100 training steps.
+
+  for split in ["train", "val"]:
+    data = train_IDs if split == "train" else val_IDs
+    losses = torch.zeros(100)
+
+    for k in range(100):
+      x, y = get_batch(data)
+
+      logits = dec(x)
+      loss = F.cross_entropy(
+          logits.view(B*T, vocab_size),
+          y.view(B*T)
+      )
+      losses[k] = loss.item()
+
+    out[split] = losses.mean().item()
+
+  dec.train()
+  return out
+
+
+#------------------------------------------------------------------------------------------
 
 # TRAINING LOOP WITH RANDOM BATCH(SEQUENCE) SELECTION:
 
-def get_batch(data):
-  ix = torch.randint(0, len(data)-T, (B,))   # gives (4,)
-
-  x = torch.stack([data[i:i+T] for i in ix])   # gives (4,8)
-  y = torch.stack([data[i+1:i+T+1] for i in ix])
-
-  return x,y
-
-
 dec.train()
-for step in range(1000):
+for step in range(training_steps):
 
-  tokenIDs,targetIDs = get_batch(data)
+  if step%100 == 0:
+    out = estimate_loss()
+    print("step:", step, "train_loss:", out['train'], "val_loss:", out["val"])
 
-  logits = dec(tokenIDs)  # logits shape will be B,T,vocab_size that is 4,8,50257
+  x_train, y_train = get_batch(train_IDs)
+
+  logits = dec(x_train)  # logits shape will be B,T,vocab_size that is 4,8,50257
 
   loss = F.cross_entropy(
       logits.view(B*T, vocab_size),
-      targetIDs.view(B*T)
-  )
-
-  optimizer = torch.optim.AdamW(
-      dec.parameters(),
-      lr = 0.001
+      y_train.view(B*T)
   )
 
   optimizer.zero_grad()
@@ -197,36 +256,10 @@ for step in range(1000):
 
   optimizer.step()
 
-  if step%100 == 0:
-    print("step:", step, "Loss:", loss.item())
 
-# Next token prediction
+# AUTOREGRESSIVE TEXT GENERATION
 
-dec.eval()
-
-prompt = "capital of India"
-
-tokenIDs = torch.tensor(tokenizer.encode(prompt), dtype=torch.long).unsqueeze(0)  # bcuz tokenizer returns tokens as list we have to make that list into tensors.
-
-print('prompt IDs:', tokenIDs, '\n', tokenIDs.shape )
-
-with torch.no_grad():  # don't track weights and no gradient calculation cuz it is prediction not training
-    logits=dec(tokenIDs)
-
-
-last_token_logits = logits[ : ,-1, : ]
-
-probs = F.softmax(last_token_logits, dim=-1)
-
-print(probs.sum(dim=-1))
-
-next_token = torch.argmax(probs, dim=-1)   # returns the index of the highest value in probabilities, where that index is tokenID We.K.that so o/p: tensor[index/tokenID]
-print("Next TokenID:", next_token.item())   # extracts that index/tokenID from tensor to value
-print("Next token:", repr(tokenizer.decode([next_token.item()])))   # that value put into list and decoded
-
-# AUTOREGRESSIVE NEXT TOKEN PREDICTION
-# max_context_window = 8. And we know our context length that our model can process
-# is 8 tokens in single forward pass, it can pay attention to only 8 tokens.
+# max_context_window = 8. And we know our context length that our model can process is 8 tokens in single forward pass, it can pay attention to only 8 tokens.
 
 def generate(promptIDs, max_new_tokens, temperature, top_k, top_p):
   dec.eval()
@@ -234,6 +267,7 @@ def generate(promptIDs, max_new_tokens, temperature, top_k, top_p):
   IDs = promptIDs
 
   with torch.no_grad():
+
     for _ in range(max_new_tokens):
 
         # 1.restrict context length to T
@@ -252,7 +286,7 @@ def generate(promptIDs, max_new_tokens, temperature, top_k, top_p):
               last_token_logits < values[ : ,-1: ],
               float('-inf')
           )
-        
+
         # 5.Implement top_p (cumulative probability sampling)
         if top_p < 1.0:
           sorted_logits, sorted_indices = torch.sort(last_token_logits, descending=True, dim=-1)
@@ -260,8 +294,8 @@ def generate(promptIDs, max_new_tokens, temperature, top_k, top_p):
           cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
 
           mask = cumulative_probs >= top_p
-          mask[:,1:] = mask[:,:-1].clone()
-          mask[:,0] = False
+          mask[:,1:] = mask[:,:-1].clone()    # right shift by one
+          mask[:,0] = False                   # filling 0th index with False
 
           sorted_logits = sorted_logits.masked_fill(mask, float('-inf'))
           last_token_logits = last_token_logits.scatter(
@@ -270,7 +304,7 @@ def generate(promptIDs, max_new_tokens, temperature, top_k, top_p):
               src=sorted_logits
           )
 
-        # 6.softmax for probs
+        # 6.softmax with temperature scaling for probs
         probs = F.softmax(last_token_logits/temperature, dim=-1)  # first we divide logits with temp and then softmax applied to get prob distribution
 
         # 7.next_token prediction
@@ -284,18 +318,20 @@ def generate(promptIDs, max_new_tokens, temperature, top_k, top_p):
 
   return IDs  # here we return all tokens (added new 20 tokens)
 
-prompt = "One day"
+prompt = "One day, a little girl named Lily"
 
-promptIDs = torch.tensor(tokenizer.encode(prompt), dtype=torch.long).unsqueeze(0)  # unsqueeze(0) does is adds a 0 dimension to tensor of tokenIDs eg: tensor [promptIDs] to tensor [[prom]] - shape is (1,promptIDs)
+promptIDs = torch.tensor(tokenizer.encode(prompt), dtype=torch.long).unsqueeze(0).to(device)  # unsqueeze(0) does is adds a 0 dimension to tensor of tokenIDs eg: tensor [promptIDs] to tensor [[prom]] - shape is (1,promptIDs)
 print(promptIDs.shape)
 
 temperature = 0.8
 max_new_tokens = 20  # we will get next 20 tokens after prompt
-top_k=3
-top_p = 1.0
+top_k=None
+top_p = 0.9
 
 generated_IDs = generate(promptIDs, max_new_tokens, temperature, top_k, top_p)
 print(generated_IDs.shape)
 print()
 
 print(repr(tokenizer.decode(generated_IDs[0].tolist())))    # generated[0] does is (1,20+prompt_IDs) -> tensor(20+prompt_IDs,)
+
+
